@@ -1,0 +1,368 @@
+
+name: macOS ARM64 Diagnostics
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-diagnostics-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  AGE_VERSION: v1.2.1
+  PYTHON_VERSION: "3.11"
+
+jobs:
+  diagnose:
+    name: Build and inspect on macOS ARM64
+    runs-on: macos-latest
+    timeout-minutes: 40
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Collect system information
+        id: system
+        shell: bash
+        run: |
+          mkdir -p diagnostics
+
+          {
+            echo "=== macOS ==="
+            sw_vers
+
+            echo
+            echo "=== Kernel ==="
+            uname -a
+
+            echo
+            echo "=== Architecture ==="
+            uname -m
+
+            echo
+            echo "=== Python ==="
+            python --version
+            python -c "import platform, sys; print(platform.machine()); print(sys.executable)"
+
+            echo
+            echo "=== Xcode ==="
+            xcodebuild -version || true
+
+            echo
+            echo "=== SDK ==="
+            xcrun --show-sdk-version || true
+          } 2>&1 | tee diagnostics/system.txt
+
+          if [[ "$(uname -m)" != "arm64" ]]; then
+            echo "::error::Expected ARM64 runner, got $(uname -m)"
+            exit 1
+          fi
+
+      - name: Install dependencies
+        id: dependencies
+        shell: bash
+        run: |
+          set -o pipefail
+
+          python -m pip install --upgrade pip
+          python -m pip install -e . pyinstaller pytest \
+            2>&1 | tee diagnostics/install.txt
+
+          python -m pip freeze > diagnostics/pip-freeze.txt
+
+      - name: Run existing tests
+        id: tests
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -o pipefail
+          python -m pytest -vv \
+            2>&1 | tee diagnostics/pytest.txt
+
+      - name: Check Python imports
+        id: imports
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -o pipefail
+
+          python - <<'PY' 2>&1 | tee diagnostics/imports.txt
+          import platform
+          import sys
+
+          print("Python:", sys.version)
+          print("Architecture:", platform.machine())
+
+          from utils import get_os, get_arch
+
+          print("Detected OS:", get_os())
+          print("Detected architecture:", get_arch())
+
+          assert get_os() == "darwin", "Incorrect OS detection"
+          assert get_arch() == "arm64", "Incorrect architecture detection"
+
+          modules = [
+              "main",
+              "utils",
+              "config",
+              "core",
+              "clash_api",
+              "sub_meta",
+              "sub_client",
+              "age_crypto",
+              "tui",
+              "tui_app",
+              "tui_widgets",
+              "tui_connections",
+              "tui_rollback",
+              "tui_routing",
+              "user_routing",
+          ]
+
+          for name in modules:
+              print(f"Importing {name}...")
+              __import__(name)
+              print(f"OK: {name}")
+
+          print("ALL IMPORTS PASSED")
+          PY
+
+      - name: Prepare release assets
+        id: assets
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p diagnostics age-extract age-dist
+
+          cat > mirrors.txt <<'EOF'
+          https://ghproxy.net/
+          https://ghfast.top/
+          https://gh-proxy.org/
+          EOF
+
+          PKG="age-${AGE_VERSION}-darwin-arm64.tar.gz"
+          URL="https://github.com/FiloSottile/age/releases/download/${AGE_VERSION}/${PKG}"
+
+          echo "Downloading $URL"
+          curl -fsSL --retry 3 -o "$PKG" "$URL"
+
+          tar -xzf "$PKG" -C age-extract
+          cp age-extract/age/age age-dist/age
+          chmod +x age-dist/age
+
+          ./age-dist/age --version \
+            2>&1 | tee diagnostics/age.txt
+
+          cat > START.command <<'EOF'
+          #!/bin/bash
+          cd "$(dirname "$0")" || exit 1
+          chmod +x ./Varekai ./age 2>/dev/null
+          xattr -dr com.apple.quarantine . 2>/dev/null
+          exec sudo -E ./Varekai
+          EOF
+
+          chmod +x START.command
+
+      - name: Build Varekai with PyInstaller
+        id: build
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python - <<'PY'
+          import pathlib
+          import re
+
+          text = pathlib.Path("pyproject.toml").read_text(
+              encoding="utf-8"
+          )
+          version = re.search(
+              r'^version\s*=\s*"([^"]+)"',
+              text,
+              re.M
+          ).group(1)
+
+          pathlib.Path("_build_version.py").write_text(
+              f'BUILD_VERSION = "{version}"\n',
+              encoding="utf-8"
+          )
+
+          print("Embedded version:", version)
+          PY
+
+          pyinstaller --clean --noconfirm \
+            --onedir \
+            --name Varekai \
+            --hidden-import _build_version \
+            --log-level DEBUG \
+            main.py \
+            2>&1 | tee diagnostics/pyinstaller.txt
+
+          mkdir -p dist/varekai-client
+          mv dist/Varekai/* dist/varekai-client/
+
+          cp age-dist/age dist/varekai-client/age
+          cp mirrors.txt dist/varekai-client/
+          cp START.command dist/varekai-client/
+
+      - name: Inspect binaries before signing
+        id: inspect
+        if: always()
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -uo pipefail
+
+          BUNDLE="dist/varekai-client"
+          mkdir -p diagnostics
+
+          if [[ ! -d "$BUNDLE" ]]; then
+            echo "Bundle not found; build probably failed." \
+              | tee diagnostics/binaries.txt
+            exit 1
+          fi
+
+          {
+            echo "=== Bundle structure ==="
+            find "$BUNDLE" -maxdepth 3 -print
+
+            echo
+            echo "=== Mach-O binaries ==="
+
+            while IFS= read -r -d '' f; do
+              DESCRIPTION="$(file -b "$f")"
+
+              if [[ "$DESCRIPTION" == *"Mach-O"* ]]; then
+                echo
+                echo "FILE: $f"
+                echo "$DESCRIPTION"
+
+                echo "--- Architecture ---"
+                lipo -info "$f" 2>&1 || true
+
+                echo "--- Linked libraries ---"
+                otool -L "$f" 2>&1 || true
+
+                echo "--- Existing signature ---"
+                codesign -dv --verbose=4 "$f" 2>&1 || true
+              fi
+            done < <(find "$BUNDLE" -type f -print0)
+
+          } 2>&1 | tee diagnostics/binaries.txt
+
+      - name: Apply release signing procedure
+        id: signing
+        if: steps.build.outcome == 'success'
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          BUNDLE="dist/varekai-client"
+
+          find "$BUNDLE" -type f \
+            \( -name '*.so' -o -name '*.dylib' \
+               -o -name 'Python' -o -name 'Varekai' \) \
+            -print0 |
+            while IFS= read -r -d '' f; do
+              codesign --remove-signature "$f" 2>/dev/null || true
+            done
+
+          find "$BUNDLE/_internal" -type f \
+            \( -name '*.so' -o -name '*.dylib' \) \
+            -print0 |
+            while IFS= read -r -d '' f; do
+              codesign --force --timestamp=none --sign - "$f"
+            done
+
+          find "$BUNDLE/_internal" -maxdepth 1 \
+            -name '*.framework' -print0 |
+            while IFS= read -r -d '' fw; do
+              codesign --force --timestamp=none --sign - "$fw"
+            done
+
+          codesign --force --timestamp=none --sign - "$BUNDLE/age"
+          codesign --force --timestamp=none --sign - "$BUNDLE/Varekai"
+
+          {
+            echo "=== Varekai signature ==="
+            codesign --verify --strict --verbose=2 "$BUNDLE/Varekai"
+
+            echo
+            echo "=== age signature ==="
+            codesign --verify --strict --verbose=2 "$BUNDLE/age"
+
+            echo
+            echo "=== Python.framework signature ==="
+
+            if [[ -d "$BUNDLE/_internal/Python.framework" ]]; then
+              codesign --verify --deep --strict --verbose=2 \
+                "$BUNDLE/_internal/Python.framework"
+            fi
+
+            echo
+            echo "=== Gatekeeper assessment ==="
+            spctl --assess --type execute --verbose=4 \
+              "$BUNDLE/Varekai" || true
+
+          } 2>&1 | tee diagnostics/signatures.txt
+
+      - name: Upload diagnostics and build
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: varekai-macos-diagnostics-${{ github.run_number }}
+          path: |
+            diagnostics/
+            dist/varekai-client/
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Report result
+        if: always()
+        shell: bash
+        env:
+          SYSTEM: ${{ steps.system.outcome }}
+          DEPS: ${{ steps.dependencies.outcome }}
+          TESTS: ${{ steps.tests.outcome }}
+          IMPORTS: ${{ steps.imports.outcome }}
+          ASSETS: ${{ steps.assets.outcome }}
+          BUILD: ${{ steps.build.outcome }}
+          INSPECT: ${{ steps.inspect.outcome }}
+          SIGNING: ${{ steps.signing.outcome }}
+        run: |
+          {
+            echo "# Varekai macOS diagnostics"
+            echo
+            echo "| Check | Result |"
+            echo "|---|---|"
+            echo "| System | $SYSTEM |"
+            echo "| Dependencies | $DEPS |"
+            echo "| Pytest | $TESTS |"
+            echo "| Python imports | $IMPORTS |"
+            echo "| Release assets | $ASSETS |"
+            echo "| PyInstaller | $BUILD |"
+            echo "| Binary inspection | $INSPECT |"
+            echo "| Code signing | $SIGNING |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          for result in "$SYSTEM" "$DEPS" "$TESTS" \
+                        "$IMPORTS" "$ASSETS" "$BUILD" \
+                        "$INSPECT" "$SIGNING"; do
+            if [[ "$result" != "success" ]]; then
+              echo "::error::One or more diagnostic stages failed."
+              exit 1
+            fi
+          done
