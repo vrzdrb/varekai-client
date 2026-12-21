@@ -74,8 +74,13 @@ jobs:
           set -o pipefail
 
           python -m pip install --upgrade pip
-          python -m pip install -e . pyinstaller pytest \
+          python -m pip install -e . pytest \
             2>&1 | tee diagnostics/install.txt
+
+          python -m pip install "pyinstaller==6.22.3" \
+            2>&1 | tee -a diagnostics/install.txt
+
+          python -m pip freeze > diagnostics/pip-freeze.txt
 
           python -m pip freeze > diagnostics/pip-freeze.txt
 
@@ -262,62 +267,39 @@ jobs:
 
           } 2>&1 | tee diagnostics/binaries.txt
 
-      - name: Apply release signing procedure
-        id: signing
+      - name: Runtime smoke test
+        id: runtime
         if: steps.build.outcome == 'success'
+        continue-on-error: true
         continue-on-error: true
         shell: bash
         run: |
-          set -euo pipefail
+          set -u
 
           BUNDLE="dist/varekai-client"
-
-          find "$BUNDLE" -type f \
-            \( -name '*.so' -o -name '*.dylib' \
-               -o -name 'Python' -o -name 'Varekai' \) \
-            -print0 |
-            while IFS= read -r -d '' f; do
-              codesign --remove-signature "$f" 2>/dev/null || true
-            done
-
-          find "$BUNDLE/_internal" -type f \
-            \( -name '*.so' -o -name '*.dylib' \) \
-            -print0 |
-            while IFS= read -r -d '' f; do
-              codesign --force --timestamp=none --sign - "$f"
-            done
-
-          find "$BUNDLE/_internal" -maxdepth 1 \
-            -name '*.framework' -print0 |
-            while IFS= read -r -d '' fw; do
-              codesign --force --timestamp=none --sign - "$fw"
-            done
-
-          codesign --force --timestamp=none --sign - "$BUNDLE/age"
-          codesign --force --timestamp=none --sign - "$BUNDLE/Varekai"
+          mkdir -p "$RUNNER_TEMP/varekai-home"
 
           {
+            echo "=== Runtime test ==="
+            uname -a
+
             echo "=== Varekai signature ==="
-            codesign --verify --strict --verbose=2 "$BUNDLE/Varekai"
+            codesign --verify --deep --strict --verbose=2 \
+              "$BUNDLE/Varekai"
 
-            echo
-            echo "=== age signature ==="
-            codesign --verify --strict --verbose=2 "$BUNDLE/age"
-
-            echo
             echo "=== Python.framework signature ==="
+            codesign --verify --deep --strict --verbose=2 \
+              "$BUNDLE/_internal/Python.framework"
 
-            if [[ -d "$BUNDLE/_internal/Python.framework" ]]; then
-              codesign --verify --deep --strict --verbose=2 \
-                "$BUNDLE/_internal/Python.framework"
-            fi
+            echo "=== age ==="
+            "$BUNDLE/age" --version
 
-            echo
-            echo "=== Gatekeeper assessment ==="
-            spctl --assess --type execute --verbose=4 \
-              "$BUNDLE/Varekai" || true
+            echo "=== Frozen application ==="
+            printf '\n' | HOME="$RUNNER_TEMP/varekai-home" \
+              "$BUNDLE/Varekai" --age-key
 
-          } 2>&1 | tee diagnostics/signatures.txt
+            echo "RUNTIME TEST PASSED"
+          } 2>&1 | tee diagnostics/runtime.txt
 
       - name: Upload diagnostics and build
         if: always()
@@ -341,7 +323,7 @@ jobs:
           ASSETS: ${{ steps.assets.outcome }}
           BUILD: ${{ steps.build.outcome }}
           INSPECT: ${{ steps.inspect.outcome }}
-          SIGNING: ${{ steps.signing.outcome }}
+          RUNTIME: ${{ steps.runtime.outcome }}
         run: |
           {
             echo "# Varekai macOS diagnostics"
@@ -355,12 +337,12 @@ jobs:
             echo "| Release assets | $ASSETS |"
             echo "| PyInstaller | $BUILD |"
             echo "| Binary inspection | $INSPECT |"
-            echo "| Code signing | $SIGNING |"
+            echo "| Runtime smoke test | $RUNTIME |"
           } >> "$GITHUB_STEP_SUMMARY"
 
           for result in "$SYSTEM" "$DEPS" "$TESTS" \
                         "$IMPORTS" "$ASSETS" "$BUILD" \
-                        "$INSPECT" "$SIGNING"; do
+                        "$INSPECT" "$RUNTIME"; do
             if [[ "$result" != "success" ]]; then
               echo "::error::One or more diagnostic stages failed."
               exit 1

@@ -44,10 +44,17 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Install dependencies (latest)
+      - name: Install dependencies
         shell: bash
         run: |
-          pip install -e . pyinstaller
+          python -m pip install --upgrade pip
+          python -m pip install -e .
+
+          if [ "${{ matrix.platform }}" = "macos" ]; then
+            python -m pip install "pyinstaller==6.22.3"
+          else
+            python -m pip install pyinstaller
+          fi
 
       - name: Create mirrors list
         shell: bash
@@ -88,10 +95,12 @@ jobs:
         if: matrix.platform == 'macos'
         shell: bash
         run: |
-          # sudo -E, а не osascript из main.py: do shell script запускает
-          # процесс с пайпами вместо терминала, и TUI без TTY не поднимется.
-          # xattr -dr снимает карантин РЕКУРСИВНО — в том числе с age.
-          printf '#!/bin/bash\ncd "$(dirname "$0")" || exit 1\nchmod +x ./Varekai ./age 2>/dev/null\nxattr -dr com.apple.quarantine . 2>/dev/null\nexec sudo -E ./Varekai\n' > START.command
+          cat > START.command <<'EOF'
+          #!/bin/bash
+          cd "$(dirname "$0")" || exit 1
+          chmod +x ./Varekai ./age 2>/dev/null
+          exec sudo -E ./Varekai
+          EOF
           chmod +x START.command
 
       - name: Embed version into build
@@ -117,38 +126,6 @@ jobs:
             mkdir -p dist/varekai-client
             mv dist/Varekai/* dist/varekai-client/
             cp age-dist/age dist/varekai-client/age
-            BUNDLE=dist/varekai-client
-
-            # Подпись ИЗНУТРИ НАРУЖУ. --deep на голом Mach-O вложенный
-            # код не обходит: переподписывался только исполняемый файл.
-            find "$BUNDLE" -type f \
-              \( -name '*.so' -o -name '*.dylib' -o -name 'Python' \
-                 -o -name 'Varekai' \) -print0 |
-              while IFS= read -r -d '' f; do
-                codesign --remove-signature "$f" 2>/dev/null || true
-              done
-
-            find "$BUNDLE/_internal" -type f \
-              \( -name '*.so' -o -name '*.dylib' \) -print0 |
-              while IFS= read -r -d '' f; do
-                codesign --force --timestamp=none --sign - "$f"
-              done
-
-            find "$BUNDLE/_internal" -maxdepth 1 -name '*.framework' -print0 |
-              while IFS= read -r -d '' fw; do
-                codesign --force --timestamp=none --sign - "$fw"
-              done
-
-            # Bundled age — тоже подписываем, иначе Gatekeeper его не пустит.
-            codesign --force --timestamp=none --sign - "$BUNDLE/age"
-            codesign --force --timestamp=none --sign - "$BUNDLE/Varekai"
-
-            codesign --verify --strict --verbose=2 "$BUNDLE/age"
-            codesign --verify --strict --verbose=2 "$BUNDLE/Varekai"
-            if [ -d "$BUNDLE/_internal/Python.framework" ]; then
-              codesign --verify --deep --strict --verbose=2 \
-                "$BUNDLE/_internal/Python.framework"
-            fi
           else
             pyinstaller --onedir --name varekai-client --hidden-import _build_version --icon app.ico main.py
             if [ "${{ matrix.platform }}" = "windows" ]; then
@@ -186,6 +163,78 @@ jobs:
           else
             tar -czf ../varekai-client-${{ matrix.platform }}-${{ matrix.arch }}-v${{ inputs.version }}.tar.gz varekai-client/
           fi
+
+      - name: macOS runtime smoke test
+        if: matrix.platform == 'macos'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          DMG="varekai-client-macos-arm64-v${{ inputs.version }}.dmg"
+          MOUNT="$RUNNER_TEMP/varekai-dmg"
+          TEST="$RUNNER_TEMP/varekai-runtime"
+
+          mkdir -p "$MOUNT" "$TEST"
+
+          echo "=== Mount DMG ==="
+          hdiutil attach "$DMG" \
+            -nobrowse -readonly -mountpoint "$MOUNT"
+
+          trap 'hdiutil detach "$MOUNT" -quiet || true' EXIT
+
+          echo "=== Copy files to writable directory ==="
+          ditto "$MOUNT" "$TEST"
+
+          echo "=== Check architecture ==="
+          uname -m
+          test "$(uname -m)" = "arm64"
+
+          echo "=== Check bundle ==="
+          test -x "$TEST/Varekai"
+          test -x "$TEST/age"
+          test -d "$TEST/_internal/Python.framework"
+
+          echo "=== Verify signatures ==="
+          codesign --verify --deep --strict --verbose=2 \
+            "$TEST/Varekai"
+
+          codesign --verify --deep --strict --verbose=2 \
+            "$TEST/_internal/Python.framework"
+
+          echo "=== Test age ==="
+          "$TEST/age" --version
+
+          echo "=== Test frozen Python runtime ==="
+
+          mkdir -p "$RUNNER_TEMP/varekai-home"
+
+          set +e
+          printf '\n' | HOME="$RUNNER_TEMP/varekai-home" \
+            "$TEST/Varekai" --age-key \
+            > "$RUNNER_TEMP/varekai-smoke.log" 2>&1
+
+          RESULT=$?
+          set -e
+
+          cat "$RUNNER_TEMP/varekai-smoke.log"
+
+          if [ "$RESULT" -ne 0 ]; then
+            echo "::error::Varekai runtime smoke test failed"
+            exit "$RESULT"
+          fi
+
+          echo "MACOS RUNTIME TEST PASSED"
+
+      - name: Upload macOS runtime diagnostics
+        if: always() && matrix.platform == 'macos'
+        uses: actions/upload-artifact@v4
+        with:
+          name: varekai-macos-runtime-logs
+          path: |
+            ${{ runner.temp }}/varekai-smoke.log
+            ${{ runner.temp }}/varekai-runtime/
+          if-no-files-found: warn
+          retention-days: 14
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
