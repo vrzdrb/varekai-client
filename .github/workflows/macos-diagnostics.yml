@@ -220,6 +220,31 @@ jobs:
           cp mirrors.txt dist/varekai-client/
           cp START.command dist/varekai-client/
 
+      - name: Sign Python.framework bundle
+        id: framework_sign
+        if: steps.build.outcome == 'success'
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          FRAMEWORK="dist/varekai-client/_internal/Python.framework"
+
+          echo "=== Before signing ==="
+          codesign -dv --verbose=4 "$FRAMEWORK" 2>&1 || true
+
+          echo "=== Sign framework bundle ==="
+          codesign --force \
+            --sign - \
+            --timestamp=none \
+            "$FRAMEWORK"
+
+          echo "=== Verify framework bundle ==="
+          codesign --verify --deep --strict --verbose=2 \
+            "$FRAMEWORK"
+
+          echo "PYTHON FRAMEWORK SIGNING PASSED"
+
       - name: Inspect binaries before signing
         id: inspect
         if: always()
@@ -267,7 +292,7 @@ jobs:
 
       - name: Runtime smoke test
         id: runtime
-        if: steps.build.outcome == 'success'
+        if: steps.build.outcome == 'success' && steps.framework_sign.outcome == 'success'
         continue-on-error: true
         shell: bash
         run: |
@@ -321,6 +346,7 @@ jobs:
           BUILD: ${{ steps.build.outcome }}
           INSPECT: ${{ steps.inspect.outcome }}
           RUNTIME: ${{ steps.runtime.outcome }}
+          FRAMEWORK: ${{ steps.framework_sign.outcome }}
         run: |
           {
             echo "# Varekai macOS diagnostics"
@@ -335,11 +361,12 @@ jobs:
             echo "| PyInstaller | $BUILD |"
             echo "| Binary inspection | $INSPECT |"
             echo "| Runtime smoke test | $RUNTIME |"
+            echo "| Python.framework signing | $FRAMEWORK |"
           } >> "$GITHUB_STEP_SUMMARY"
 
           for result in "$SYSTEM" "$DEPS" "$TESTS" \
                         "$IMPORTS" "$ASSETS" "$BUILD" \
-                        "$INSPECT" "$RUNTIME"; do
+                        "$INSPECT" "$FRAMEWORK" "$RUNTIME"; do
             if [[ "$result" != "success" ]]; then
               echo "::error::One or more diagnostic stages failed."
               exit 1
